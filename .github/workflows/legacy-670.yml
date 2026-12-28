@@ -1,0 +1,166 @@
+name: Legacy 6.7.0 update
+on:
+  schedule:
+    - cron: '17,47 * * * *'
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: legacy-670
+  cancel-in-progress: false
+jobs:
+  publish:
+    if: github.repository_id == '1514410678' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - name: Verify and renew encrypted update
+        shell: python
+        env:
+          LEGACY_CHANNEL: ${{ secrets.DELIVERY_670 }}
+        run: |
+          """Publish a time-limited delivery copy for older clients of one pinned release."""
+          import hashlib
+          import json
+          import os
+          import re
+          import sys
+          import time
+          import urllib.error
+          import urllib.request
+
+          SNAPSHOT = "5b85701bfd818a39cee3251b8e381340ddf86bc4"
+          AD_SHA = "ee7af42a98792365869dd573ef8f16fcbbb90c23a4f22f26491e1666dabadaa0"
+          BODY_SHA = "f3cd3f5858769818a70fe2a90e16cab1c27c21ea55161796f4f23dc54106b934"
+          TOTAL = 2884933
+          CLOUD_BLOCK = 524288
+          REFRESH_IF_UNDER = 85 * 60
+          COUNTS = (6, 7)
+          AGENT = "AppReleaseCompatibility/1.0"
+
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, *args, **kwargs):
+                  return None
+
+          http = urllib.request.build_opener(NoRedirect)
+
+          def require(value, label):
+              if not value:
+                  raise ValueError(label)
+
+          def get(url, limit, body=None, message=None):
+              headers = {"User-Agent": AGENT, "Cache-Control": "no-cache"}
+              if body is not None:
+                  headers.update({"X-Message": message, "X-Filename": "payload.bin",
+                                  "X-Firebase": "no", "Content-Type": "application/octet-stream"})
+              for attempt in range(3):
+                  try:
+                      req = urllib.request.Request(url, data=body, headers=headers)
+                      with http.open(req, timeout=26) as reply:
+                          require(reply.status == 200, "status")
+                          value = reply.read(limit + 1)
+                          require(len(value) <= limit, "length")
+                          return value
+                  except urllib.error.HTTPError as e:
+                      if body is not None or e.code not in (500, 502, 503, 504) or attempt == 2:
+                          raise
+                  except OSError:
+                      if body is not None or attempt == 2:
+                          raise
+                  time.sleep(2 + attempt)
+
+          def metadata(base):
+              ad_bytes = get(base + "channel.dat", 3000)
+              require(hashlib.sha256(ad_bytes).hexdigest() == AD_SHA, "pinned version")
+              return ad_bytes.decode("ascii")
+
+          def package(base):
+              count = (TOTAL + CLOUD_BLOCK - 1) // CLOUD_BLOCK
+              result = b"".join(get(base + "objects/" + AD_SHA + "/%02d.dat" % i, CLOUD_BLOCK)
+                                for i in range(count))
+              require(len(result) == TOTAL and hashlib.sha256(result).hexdigest() == BODY_SHA, "package")
+              return result
+
+          def listings(url, ad):
+              sets = {n: {} for n in COUNTS}
+              raw = get(url + "/json?poll=1&since=all", 5000000)
+              for line in raw.splitlines():
+                  if not line.strip():
+                      continue
+                  try:
+                      rec = json.loads(line)
+                      header = rec.get("message", "").split(":")
+                      if len(header) != 3 or header[0] != ad or rec.get("event") != "message":
+                          continue
+                      n, i = int(header[1]), int(header[2])
+                      if n not in sets or not 0 <= i < n:
+                          continue
+                      item = rec["attachment"]
+                      if not re.fullmatch(r"https://ntfy[.]sh/file/[a-zA-Z0-9_.-]+", item["url"]):
+                          continue
+                      exp = int(item["expires"])
+                      step = (TOTAL + n - 1) // n
+                      if "size" in item and int(item["size"]) != min(step, TOTAL - step * i):
+                          continue
+                      if exp > time.time():
+                          sets[n][i] = (exp, item["url"])
+                  except (AttributeError, ValueError, KeyError, TypeError):
+                      continue
+              return sets
+
+          def complete(parts, n):
+              if len(parts) != n:
+                  return 0
+              return min(parts[i][0] for i in range(n))
+
+          def run():
+              channel = os.environ.get("LEGACY_CHANNEL", "")
+              require(re.fullmatch("ttv63[a-f0-9]{40}", channel), "channel")
+              repo = os.environ["GITHUB_REPOSITORY"]
+              require(re.fullmatch(r"[A-Za-z0-9-]+/mobile-updates-6b42dc75", repo), "project")
+              url = "https://ntfy.sh/" + channel
+              base = "https://raw.githubusercontent.com/" + repo + "/" + SNAPSHOT + "/"
+              ad = metadata(base)
+              groups = listings(url, ad)
+              active = max(COUNTS, key=lambda n: complete(groups[n], n))
+              life = complete(groups[active], active) - time.time()
+              if life > REFRESH_IF_UNDER:
+                  print("Active delivery verified. Nothing to publish.")
+                  return
+              # Distinct fragment counts keep older clients from mixing a partial refresh
+              # with a previous, still valid group. Every publication uses identical bytes.
+              if life <= 0:
+                  n = max(COUNTS, key=lambda size: len(groups[size]))
+              else:
+                  n = COUNTS[1] if active == COUNTS[0] else COUNTS[0]
+              data = package(base)
+              step = (len(data) + n - 1) // n
+              parts = [data[i*step:(i+1)*step] for i in range(n)]
+              uploaded = 0
+              for i, part in enumerate(parts):
+                  old = groups[n].get(i)
+                  if old and old[0] > time.time() + REFRESH_IF_UNDER:
+                      if get(old[1], step) == part:
+                          continue
+                  resp = get(url, 16384, part, ad + ":%d:%d" % (n, i))
+                  require(json.loads(resp).get("event") == "message", "publish")
+                  uploaded += 1
+                  time.sleep(1)
+              for delay in (2, 6, 15):
+                  time.sleep(delay)
+                  served = listings(url, ad)[n]
+                  if complete(served, n) > time.time() + REFRESH_IF_UNDER:
+                      break
+              require(complete(served, n) > time.time() + REFRESH_IF_UNDER, "incomplete")
+              for i in range(n):
+                  require(get(served[i][1], step) == parts[i], "readback")
+              print("Verified all", n, "encrypted fragments. Published", uploaded, "fragments.")
+
+          if __name__ == "__main__":
+              try:
+                  run()
+              except urllib.error.HTTPError as error:
+                  print("Release service returned HTTP", error.code)
+                  sys.exit(1)
+              except Exception as error:
+                  print("Release verification failed.", type(error).__name__)
+                  sys.exit(1)
